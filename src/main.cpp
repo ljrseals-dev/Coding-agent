@@ -6,6 +6,7 @@
 #include "cma/agent.hpp"
 #include "cma/anthropic.hpp"
 #include "cma/exercise.hpp"
+#include "cma/local.hpp"
 #include "cma/prompts.hpp"
 #include "cma/constraints.hpp"
 #include "cma/git_safety.hpp"
@@ -43,7 +44,7 @@ R"(cma - Code-Mentor-Agent (C++20 coding bot + engineering mentor)
   cma check-patch FILE [--general]          bug-tracer hard-constraint check on a unified diff
   cma check-report FILE                     validate VULN/CAUSE/FIX/TEST format
   cma run      --mode training|builder|critic|research --task TEXT --workdir DIR
-               [--provider-cmd CMD | --script FILE | native Anthropic client via ANTHROPIC_API_KEY] [--model M] [--isolate] [--max-steps N] [--allow-commit] [--agents DIR] [--skills DIR]
+               [--backend local|anthropic] [--local-url URL] [--model M] [--provider-cmd CMD | --script FILE]\n               default backend: local model server (offline); anthropic only if ANTHROPIC_API_KEY is set [--isolate] [--max-steps N] [--allow-commit] [--agents DIR] [--skills DIR]
   cma apply    --repo R --worktree W --branch B --approve     apply an isolated attempt to your tree
   cma discard  --repo R --worktree W --branch B               delete an isolated attempt
 )";
@@ -161,10 +162,19 @@ int main(int argc, char** argv) {
       if (a.count("script")) prov = std::make_unique<ScriptedProvider>(ScriptedProvider::from_json(slurp(get(a, "script"))));
       else if (a.count("provider-cmd")) prov = std::make_unique<CommandProvider>(get(a, "provider-cmd"));
       else {
+        // Offline-first: local model server unless an Anthropic key is set or --backend anthropic is given.
         auto ac = AnthropicProvider::config_from_env();
-        if (a.count("model")) ac.model = get(a, "model");
-        if (ac.api_key.empty()) { std::cerr << "need ANTHROPIC_API_KEY (native client), --provider-cmd, or --script\n"; return 2; }
-        prov = std::make_unique<AnthropicProvider>(ac);
+        std::string backend = get(a, "backend", ac.api_key.empty() ? "local" : "anthropic");
+        if (backend == "anthropic") {
+          if (a.count("model")) ac.model = get(a, "model");
+          if (ac.api_key.empty()) { std::cerr << "ANTHROPIC_API_KEY is not set\n"; return 2; }
+          prov = std::make_unique<AnthropicProvider>(ac);
+        } else if (backend == "local") {
+          auto lc = LocalProvider::config_from_env();
+          if (a.count("model")) lc.model = get(a, "model");
+          if (a.count("local-url")) lc.base_url = get(a, "local-url");
+          prov = std::make_unique<LocalProvider>(lc);
+        } else { std::cerr << "--backend must be local or anthropic\n"; return 2; }
       }
 
       git::Attempt attempt; bool isolated = false;

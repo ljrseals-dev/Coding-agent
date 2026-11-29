@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(CMA_ENABLE_SANITIZERS "ASan+UBSan" OFF)
 add_library(cma_core STATIC src/shell.cpp src/command_policy.cpp src/tools.cpp src/git_safety.cpp
-  src/constraints.cpp src/skills.cpp src/llm.cpp src/agent.cpp src/mentor.cpp src/exercise.cpp src/exercise_bank.cpp src/anthropic.cpp src/prompts.cpp)
+  src/constraints.cpp src/skills.cpp src/llm.cpp src/agent.cpp src/mentor.cpp src/exercise.cpp src/exercise_bank.cpp src/anthropic.cpp src/prompts.cpp src/local.cpp)
 target_include_directories(cma_core PUBLIC include)
 target_compile_options(cma_core PUBLIC -Wall -Wextra -Wpedantic)
 if(CMA_ENABLE_SANITIZERS)

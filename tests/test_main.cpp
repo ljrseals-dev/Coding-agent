@@ -8,6 +8,7 @@
 #include "cma/agent.hpp"
 #include "cma/anthropic.hpp"
 #include "cma/exercise.hpp"
+#include "cma/local.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -380,6 +381,35 @@ TEST(anthropic_client_errors) {
   threw = false; try { http_post("ftp://x/y", {}, "", 1); } catch (const std::exception&) { threw = true; } CHECK(threw);
   threw = false; try { http_post("http://127.0.0.1:1/x", {{"a", "b\r\nEvil: 1"}}, "", 1); } catch (const std::exception&) { threw = true; } CHECK(threw);
   if (!https_supported()) { std::string m; try { http_post("https://example.invalid/", {}, "", 1); } catch (const std::exception& e) { m = e.what(); } CHECK(m.find("libcurl") != std::string::npos); }
+}
+
+// ---------------------------------------------------------------- offline local backend
+TEST(local_provider_payload_and_parse) {
+  LocalProvider::Config cfg; cfg.model = "qwen";
+  std::vector<ChatMessage> msgs{{"user", "hi", "", {}}, {"assistant", "ok", "", {{"c1", "read_file", json::Object{{"path", "a.cpp"}}}}}, {"tool", "contents", "c1", {}}};
+  auto p = LocalProvider::build_payload(cfg, "SYS", msgs, ToolBox::schema());
+  auto& ms = p.find("messages")->arr();
+  CHECK(ms.size() == 4 && ms[0].str_or("role") == "system" && ms[0].str_or("content") == "SYS");
+  auto* tc = ms[2].find("tool_calls"); CHECK(tc && tc->arr()[0].find("function")->str_or("name") == "read_file");
+  CHECK(json::parse(tc->arr()[0].find("function")->str_or("arguments")).str_or("path") == "a.cpp");   // arguments travel as a JSON string
+  CHECK(ms[3].str_or("role") == "tool" && ms[3].str_or("tool_call_id") == "c1");
+  CHECK(p.find("tools")->arr().size() == 4 && p.find("tools")->arr()[0].str_or("type") == "function" && p.find("tools")->arr()[0].find("function")->find("parameters"));
+  auto t = LocalProvider::parse_response(json::parse(R"({"choices":[{"message":{"content":"x","tool_calls":[{"id":"t9","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"ls\"}"}},{"function":{"name":"list_dir","arguments":"not json"}}]}}]})"));
+  CHECK(t.text == "x" && t.calls.size() == 2 && t.calls[0].id == "t9" && t.calls[0].args.str_or("command") == "ls");
+  CHECK(!t.calls[1].args.is_object() && t.calls[1].id == "call_2");   // malformed args surface as a tool error, not a crash
+  bool threw = false; try { LocalProvider::parse_response(json::parse("{}")); } catch (const std::exception&) { threw = true; } CHECK(threw);
+}
+TEST(local_provider_offline_roundtrip_and_hint_when_down) {
+  std::string body = R"({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":[{"id":"a","type":"function","function":{"name":"list_dir","arguments":"{}"}}]}}]})";
+  MockServer srv("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+  LocalProvider::Config c; c.base_url = srv.url(); c.timeout_s = 5;
+  auto t = LocalProvider(c).complete("sys", {{"user", "go", "", {}}}, ToolBox::schema());
+  CHECK(t.text == "done" && t.calls.size() == 1 && t.calls[0].name == "list_dir");
+  srv.th.join(); srv.th = std::thread([] {});
+  CHECK(srv.request.find("POST /v1/chat/completions") == 0 && srv.request.find("authorization") == std::string::npos && srv.request.find("x-api-key") == std::string::npos);
+  LocalProvider::Config dead; dead.base_url = "http://127.0.0.1:1"; dead.timeout_s = 2; std::string msg;
+  try { LocalProvider(dead).complete("", {}, json::Array{}); } catch (const std::exception& e) { msg = e.what(); }
+  CHECK(msg.find("llama-server") != std::string::npos);
 }
 
 // ---------------------------------------------------------------- exercise engine (native grader)

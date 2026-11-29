@@ -7,7 +7,7 @@ ifeq ($(HAVE_CURL),1)
 CXXFLAGS += -DCMA_HAVE_CURL $(shell pkg-config --cflags libcurl)
 LDLIBS := $(shell pkg-config --libs libcurl)
 endif
-LIB := src/shell.cpp src/command_policy.cpp src/tools.cpp src/git_safety.cpp src/constraints.cpp src/skills.cpp src/llm.cpp src/agent.cpp src/mentor.cpp src/exercise.cpp src/exercise_bank.cpp src/anthropic.cpp src/prompts.cpp
+LIB := src/shell.cpp src/command_policy.cpp src/tools.cpp src/git_safety.cpp src/constraints.cpp src/skills.cpp src/llm.cpp src/agent.cpp src/mentor.cpp src/exercise.cpp src/exercise_bank.cpp src/anthropic.cpp src/prompts.cpp src/local.cpp
 all: build/cma build/cma_tests
 build/cma: $(LIB) src/main.cpp include/cma/*.hpp
 	@mkdir -p build && $(CXX) $(CXXFLAGS) $(SAN) $(LIB) src/main.cpp -o $@ $(LDLIBS)
