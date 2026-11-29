@@ -5,12 +5,14 @@ A C++20 coding agent that **actually codes** (read -> write complete files -> bu
 
 ## Quick start
 ```bash
-make test                 # build + 175 checks (or: cmake -S . -B build && cmake --build build && ./build/cma_tests)
+make test                 # build + 226 checks (or: cmake -S . -B build && cmake --build build && ./build/cma_tests)
 make asan                 # same under AddressSanitizer + UBSan
-export ANTHROPIC_API_KEY=...   # only for live runs
+export ANTHROPIC_API_KEY=...   # native C++ client, no Python
 ./build/cma run --mode builder --workdir ~/myproj --isolate \
-  --task "Add a bounded ring buffer with tests" \
-  --provider-cmd "python3 scripts/anthropic_provider.py"
+  --task "Add a bounded ring buffer with tests"
+
+./build/cma exercise start --dir ~/train/today      # generates today's exercise
+./build/cma exercise grade --dir ~/train/today --record
 ```
 POSIX only (Linux/macOS/WSL). No third-party C++ dependencies.
 
@@ -30,27 +32,29 @@ POSIX only (Linux/macOS/WSL). No third-party C++ dependencies.
 - **Guards**: 3 consecutive failures, an identical-call loop, or step budget exhaustion stops the run and appends to `notes/blocked.md`.
 - **bug-tracer gates**: `cma check-patch FILE` (no new heap allocation in crypto core, SIMD only under `#ifdef`, copyright not removed, no stubs) and `cma check-report FILE` (VULN/CAUSE/FIX/TEST only).
 
-## Mentor
+## Mentor (native exercise engine, no LLM needed)
+`cma exercise start` writes a real exercise into a folder: starter code with planted bugs, a brief, and a tests/ scaffold. Hidden test harnesses stay inside the binary. `cma exercise grade` compiles your work with `-Wall -Wextra` plus AddressSanitizer/UBSan (ThreadSanitizer for the concurrency exercise), runs the hidden tests, then **mutation-tests your own tests**: your `tests/learner_tests.cpp` must pass on your code and fail on faulty variants of a reference solution. Scores: correctness = hidden tests passed, security = sanitizer-clean, testing = mutants killed, clarity = heuristic (warnings, function length, complexity reduction for refactors; this one is a proxy, not a judgment). Monday is graded by matching your `findings.md` line numbers and keywords against planted defects (false positives cost points). Exercises: Mon critique, Tue ring buffer, Wed refactor, Thu debug (logic + data race), Fri parser security. Sat design and Sun own-repos are graded manually with `cma score`. The hint ladder is enforced in code (`cma exercise hint`: solution is only written at hint 3). One exercise per weekday exists so far; rotate in more by adding entries to `src/exercise_bank.cpp` (each entry is validated by tests: starter must fail, reference must pass clean).
+
 `cma today`, `cma score ...`, `cma weekly`, `progress.md`. Hint ladder (solution locked until level 3), 1-5 scores in four categories, +1 difficulty after three consecutive sessions with 4+ everywhere, remedial flag on any 1-2. Prompts: `agents/mentor.md`; exercises: `exercises/`. Exercise 001 (rollback safety) is pre-loaded.
 
 ## Layout
 ```
 include/cma, src/      C++20 core (json, sandbox, tools, command_policy, git_safety, constraints, skills, llm, agent, mentor) + main
-tests/test_main.cpp    23 tests / 175 checks, hermetic (temp dirs and temp git repos)
+tests/test_main.cpp    31 tests / 226 checks, hermetic (temp dirs and temp git repos)
 skills/                12 original SKILL.md files (DemoLab-compatible format)
 agents/                mode prompts + orchestrator routing contract
 exercises/, progress.md, notes/blocked.md
-scripts/anthropic_provider.py   stdio provider for the Messages API
 upstream/demolab/UPSTREAM.md    provenance; nothing vendored
 ```
 
 ## Provider protocol
-`--provider-cmd` receives `{"system","messages","tools"}` on stdin and prints `{"text","tool_calls":[{"id","name","arguments"}]}`. Any model/backend can be wired in; `--script FILE` replays a JSON array of turns for dry runs.
+The default is the **native C++ Anthropic client** (`src/anthropic.cpp`): sockets for `http://` (tested against a local mock, content-length and chunked), libcurl for `https://` (auto-detected by the Makefile/CMake; if libcurl headers are missing, `https://` fails with a clear message and you can point `CMA_API_BASE` at an http gateway). Env: `ANTHROPIC_API_KEY`, `CMA_MODEL`, `CMA_API_BASE`, `CMA_MAX_TOKENS`. For any other backend, `--provider-cmd` receives `{"system","messages","tools"}` on stdin and prints `{"text","tool_calls":[{"id","name","arguments"}]}`. Any model/backend can be wired in; `--script FILE` replays a JSON array of turns for dry runs.
 
 ## Known limits (read these)
 - The command policy is a denylist, not a sandbox. Real isolation = the worktree plus a container/VM; do not run untrusted tasks on a machine with secrets.
 - Path confinement is check-then-use (TOCTOU) and POSIX-only.
 - The worktree starts from `HEAD`: uncommitted work is not visible to the agent, and applying its patch onto a conflicting dirty tree is refused (nothing changes).
-- `scripts/anthropic_provider.py` payload conversion is checked offline only; it was not run against the live API when generated.
+- The native client's HTTPS path (libcurl) and real API responses were not exercised here (no libcurl headers and no network in the build environment); the request/response handling is tested against a local mock server. Verify with a real key before relying on it.
+- Hidden exercise tests are compiled into the binary, so they are hidden from the CLI, not secret from someone who reads the source.
 - Skill selection is keyword overlap, not semantic.
 - `cma check-patch` heap/SIMD rules are regex heuristics ported from bug-tracer's harness; they flag, they do not prove.

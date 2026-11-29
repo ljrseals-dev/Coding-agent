@@ -4,6 +4,9 @@
 #include <map>
 #include <sstream>
 #include "cma/agent.hpp"
+#include "cma/anthropic.hpp"
+#include "cma/exercise.hpp"
+#include "cma/prompts.hpp"
 #include "cma/constraints.hpp"
 #include "cma/git_safety.hpp"
 #include "cma/mentor.hpp"
@@ -33,11 +36,14 @@ R"(cma - Code-Mentor-Agent (C++20 coding bot + engineering mentor)
   cma skills   [--skills DIR]
   cma today    [--date YYYY-MM-DD] [--exercises DIR] [--progress FILE]
   cma score    --progress FILE --id N --exercise TITLE --correctness N --clarity N --testing N --security N [--date D]
+  cma exercise start [--id N | --date D] --dir DIR      generate today's exercise (planted bugs, hidden tests)
+  cma exercise hint  --dir DIR                           hint ladder: 1 nudge, 2 clue, 3 solution
+  cma exercise grade --dir DIR [--record --progress F]   compile, test, sanitize, mutate, score 1-5
   cma weekly   [--progress FILE]
   cma check-patch FILE [--general]          bug-tracer hard-constraint check on a unified diff
   cma check-report FILE                     validate VULN/CAUSE/FIX/TEST format
   cma run      --mode training|builder|critic|research --task TEXT --workdir DIR
-               (--provider-cmd CMD | --script FILE) [--isolate] [--max-steps N] [--allow-commit] [--agents DIR] [--skills DIR]
+               [--provider-cmd CMD | --script FILE | native Anthropic client via ANTHROPIC_API_KEY] [--model M] [--isolate] [--max-steps N] [--allow-commit] [--agents DIR] [--skills DIR]
   cma apply    --repo R --worktree W --branch B --approve     apply an isolated attempt to your tree
   cma discard  --repo R --worktree W --branch B               delete an isolated attempt
 )";
@@ -47,7 +53,7 @@ R"(cma - Code-Mentor-Agent (C++20 coding bot + engineering mentor)
 static std::string mode_prompt(const std::string& dir, Mode m) {
   const char* f = m == Mode::Training ? "mentor.md" : m == Mode::Builder ? "coding-agent.md" : m == Mode::Critic ? "critic-agent.md" : "research-agent.md";
   bool ok = false; std::string s = slurp(fs::path(dir) / f, &ok);
-  return ok ? s : "You are a senior C++20 engineering agent. Read before modify. Never invent. Report only what you verified.";
+  return ok ? s : builtin_prompt(m);
 }
 
 int main(int argc, char** argv) {
@@ -84,6 +90,43 @@ int main(int argc, char** argv) {
       std::cout << p.render_markdown(start);
       return 0;
     }
+    if (cmd == "exercise") {
+      std::string sub = get(a, "_"), dir = get(a, "dir", ".");
+      if (sub == "start") {
+        const Exercise* ex = nullptr;
+        if (a.count("id")) ex = exercise_by_id(std::stoi(get(a, "id")));
+        else {
+          int y, m, d; std::string date = get(a, "date");
+          if (date.size() != 10 || std::sscanf(date.c_str(), "%d-%d-%d", &y, &m, &d) != 3) {
+            auto t = std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()); std::chrono::year_month_day ymd{t};
+            y = int(ymd.year()); m = int(unsigned(ymd.month())); d = int(unsigned(ymd.day()));
+          }
+          ex = exercise_for_kind(exercise_for(weekday_of(y, m, d)));
+          if (!ex) { std::cout << "Today's session (Saturday design / Sunday your own repos) is graded manually: do the work, then `cma score`.\n"; return 0; }
+        }
+        if (!ex) { std::cerr << "unknown exercise id\n"; return 2; }
+        start_exercise(*ex, dir);
+        std::cout << "Started: " << ex->title << " in " << dir << "\n\n" << ex->brief << "\n";
+        return 0;
+      }
+      const Exercise* ex = exercise_in(dir);
+      if (!ex) { std::cerr << "no exercise in " << dir << " (run: cma exercise start --dir " << dir << ")\n"; return 2; }
+      if (sub == "hint") { std::cout << next_hint(*ex, dir) << "\n"; return 0; }
+      if (sub == "grade") {
+        Grade g = grade_exercise(*ex, dir);
+        std::cout << g.report << "\nSCORES correctness=" << g.s.correctness << " clarity=" << g.s.clarity << " testing=" << g.s.testing << " security=" << g.s.security << "\n";
+        if (a.count("record")) {
+          std::string file = get(a, "progress", "progress.md"), start = "unknown";
+          Progress p = Progress::parse_markdown(slurp(file), &start);
+          int id = p.records().empty() ? 1 : p.records().back().id + 1;
+          p.add({id, get(a, "date", "unspecified"), ex->title, g.s});
+          std::ofstream(file) << p.render_markdown(start);
+          std::cout << "recorded in " << file << " (difficulty now " << p.difficulty() << "/5)\n";
+        }
+        return 0;
+      }
+      return usage();
+    }
     if (cmd == "weekly") {
       std::cout << weekly_review(Progress::parse_markdown(slurp(get(a, "progress", "progress.md"))));
       return 0;
@@ -117,7 +160,12 @@ int main(int argc, char** argv) {
       std::unique_ptr<Provider> prov;
       if (a.count("script")) prov = std::make_unique<ScriptedProvider>(ScriptedProvider::from_json(slurp(get(a, "script"))));
       else if (a.count("provider-cmd")) prov = std::make_unique<CommandProvider>(get(a, "provider-cmd"));
-      else { std::cerr << "need --provider-cmd or --script\n"; return 2; }
+      else {
+        auto ac = AnthropicProvider::config_from_env();
+        if (a.count("model")) ac.model = get(a, "model");
+        if (ac.api_key.empty()) { std::cerr << "need ANTHROPIC_API_KEY (native client), --provider-cmd, or --script\n"; return 2; }
+        prov = std::make_unique<AnthropicProvider>(ac);
+      }
 
       git::Attempt attempt; bool isolated = false;
       if (a.count("isolate")) {

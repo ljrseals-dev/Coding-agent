@@ -6,6 +6,12 @@
 #include <set>
 #include <unistd.h>
 #include "cma/agent.hpp"
+#include "cma/anthropic.hpp"
+#include "cma/exercise.hpp"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
 #include "cma/constraints.hpp"
 #include "cma/git_safety.hpp"
 #include "cma/mentor.hpp"
@@ -309,6 +315,143 @@ TEST(command_provider_roundtrip_and_failure) {
   auto req = json::parse(get("/tmp/cma-last-req.json")); CHECK(req.str_or("system") == "SYSPROMPT" && req.find("messages")->arr().size() == 1);
   CommandProvider bad("exit 3"); bool threw = false; try { bad.complete("", {}, json::Array{}); } catch (const std::exception&) { threw = true; } CHECK(threw);
   CommandProvider junk("cat > /dev/null; echo not-json"); threw = false; try { junk.complete("", {}, json::Array{}); } catch (const std::exception&) { threw = true; } CHECK(threw);
+}
+
+// ---------------------------------------------------------------- native Anthropic client
+struct MockServer {
+  int lfd = -1, port = 0; std::string request; std::thread th;
+  explicit MockServer(std::string raw_response) {
+    lfd = socket(AF_INET, SOCK_STREAM, 0); int one = 1; setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+    bind(lfd, reinterpret_cast<sockaddr*>(&a), sizeof a); listen(lfd, 1);
+    socklen_t l = sizeof a; getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &l); port = ntohs(a.sin_port);
+    th = std::thread([this, raw_response] {
+      int c = accept(lfd, nullptr, nullptr); char buf[4096]; size_t need = 0;
+      while (true) {
+        ssize_t n = recv(c, buf, sizeof buf, 0); if (n <= 0) break; request.append(buf, static_cast<size_t>(n));
+        auto he = request.find("\r\n\r\n");
+        if (he != std::string::npos) { auto cl = request.find("Content-Length: "); need = he + 4 + std::stoul(request.substr(cl + 16)); if (request.size() >= need) break; }
+      }
+      send(c, raw_response.data(), raw_response.size(), 0); close(c);
+    });
+  }
+  ~MockServer() { th.join(); close(lfd); }
+  std::string url() const { return "http://127.0.0.1:" + std::to_string(port); }
+};
+TEST(anthropic_payload_groups_tool_results) {
+  AnthropicProvider::Config cfg; cfg.model = "m";
+  std::vector<ChatMessage> msgs{{"user", "hi", "", {}}, {"assistant", "", "", {{"c1", "read_file", json::Object{{"path", "a"}}}, {"c2", "list_dir", json::Object{}}}},
+                                {"tool", "r1", "c1", {}}, {"tool", "r2", "c2", {}}};
+  auto p = AnthropicProvider::build_payload(cfg, "SYS", msgs, ToolBox::schema());
+  auto& ms = p.find("messages")->arr();
+  CHECK(ms.size() == 3 && p.str_or("system") == "SYS" && p.find("tools")->arr().size() == 4);
+  CHECK(ms[1].find("content")->arr().size() == 2 && ms[1].find("content")->arr()[0].str_or("type") == "tool_use");
+  CHECK(ms[2].find("content")->arr().size() == 2 && ms[2].find("content")->arr()[1].str_or("tool_use_id") == "c2");
+  auto t = AnthropicProvider::parse_response(json::parse(R"({"content":[{"type":"text","text":"a"},{"type":"tool_use","id":"t1","name":"n","input":{"k":1}},{"type":"text","text":"b"}]})"));
+  CHECK(t.text == "ab" && t.calls.size() == 1 && t.calls[0].id == "t1" && t.calls[0].args.int_or("k", 0) == 1);
+  bool threw = false; try { AnthropicProvider::parse_response(json::parse("{}")); } catch (const std::exception&) { threw = true; } CHECK(threw);
+}
+TEST(anthropic_client_over_http_content_length_and_chunked) {
+  std::string body = R"({"content":[{"type":"text","text":"hello"},{"type":"tool_use","id":"u1","name":"list_dir","input":{}}]})";
+  {
+    MockServer srv("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    AnthropicProvider::Config c; c.api_key = "sk-test"; c.base_url = srv.url(); c.timeout_s = 5;
+    AnthropicProvider p(c); auto t = p.complete("sys", {{"user", "go", "", {}}}, ToolBox::schema());
+    CHECK(t.text == "hello" && t.calls.size() == 1 && t.calls[0].name == "list_dir");
+    srv.th.join(); srv.th = std::thread([] {});                           // server finished; inspect what it received
+    CHECK(srv.request.find("POST /v1/messages HTTP/1.1") == 0 && srv.request.find("x-api-key: sk-test") != std::string::npos);
+    CHECK(srv.request.find("anthropic-version: 2023-06-01") != std::string::npos);
+    auto sent = json::parse(srv.request.substr(srv.request.find("\r\n\r\n") + 4)); CHECK(sent.str_or("system") == "sys");
+  }
+  {
+    char h1[16]; std::snprintf(h1, sizeof h1, "%zx", body.size() / 2);
+    char h2[16]; std::snprintf(h2, sizeof h2, "%zx", body.size() - body.size() / 2);
+    MockServer srv(std::string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") + h1 + "\r\n" + body.substr(0, body.size() / 2) + "\r\n" + h2 + "\r\n" + body.substr(body.size() / 2) + "\r\n0\r\n\r\n");
+    AnthropicProvider::Config c; c.api_key = "k"; c.base_url = srv.url(); c.timeout_s = 5;
+    auto t = AnthropicProvider(c).complete("s", {{"user", "x", "", {}}}, json::Array{}); CHECK(t.text == "hello");
+  }
+}
+TEST(anthropic_client_errors) {
+  { MockServer srv("HTTP/1.1 401 Unauthorized\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}\n");
+    AnthropicProvider::Config c; c.api_key = "k"; c.base_url = srv.url(); c.timeout_s = 5; bool threw = false; std::string msg;
+    try { AnthropicProvider(c).complete("s", {{"user", "x", "", {}}}, json::Array{}); } catch (const std::exception& e) { threw = true; msg = e.what(); }
+    CHECK(threw && msg.find("401") != std::string::npos && msg.find("sk-") == std::string::npos); }
+  AnthropicProvider::Config none; bool threw = false; try { AnthropicProvider(none).complete("", {}, json::Array{}); } catch (const std::exception&) { threw = true; } CHECK(threw);
+  threw = false; try { http_post("ftp://x/y", {}, "", 1); } catch (const std::exception&) { threw = true; } CHECK(threw);
+  threw = false; try { http_post("http://127.0.0.1:1/x", {{"a", "b\r\nEvil: 1"}}, "", 1); } catch (const std::exception&) { threw = true; } CHECK(threw);
+  if (!https_supported()) { std::string m; try { http_post("https://example.invalid/", {}, "", 1); } catch (const std::exception& e) { m = e.what(); } CHECK(m.find("libcurl") != std::string::npos); }
+}
+
+// ---------------------------------------------------------------- exercise engine (native grader)
+static void put_all(const fs::path& root, const std::vector<ExFile>& fs_) { for (auto& f : fs_) put(root / f.path, f.content); }
+TEST(exercise_bank_is_valid_starters_fail_references_pass) {
+  for (auto& ex : exercise_bank()) {
+    if (ex.grade != GradeKind::Code) continue;
+    TempDir a, b; put_all(a.p, ex.starter); put_all(b.p, ex.reference);
+    auto S = run_hidden(ex, a.p / "src"), R = run_hidden(ex, b.p / "src");
+    if (!(R.compiled && R.total > 0 && R.passed == R.total && !R.sanitizer_hit && R.warnings == 0)) std::cerr << "  reference invalid: " << ex.stem << "\n" << R.log.substr(0, 600);
+    CHECK(R.compiled && R.total > 0 && R.passed == R.total && !R.sanitizer_hit && R.warnings == 0);
+    bool starter_fails = !S.compiled || S.total == 0 || S.passed < S.total || S.sanitizer_hit;
+    if (!ex.refactor) CHECK(starter_fails); else CHECK(S.compiled && S.passed == S.total);   // refactor starter is correct, just messy
+    for (auto& m : ex.mutants) { bool found = false; for (auto& f : ex.reference) if (f.path == m.path && f.content.find(m.from) != std::string::npos) found = true; CHECK(found); }
+  }
+}
+TEST(exercise_complexity_metric) {
+  auto* w = exercise_by_id(3); auto m = measure_functions(w->starter[0].content), r = measure_functions(w->reference[0].content);
+  CHECK(m.complexity >= 10 && r.complexity <= m.complexity / 2 && m.lines > 10);
+  auto f = measure_functions("void f() { if (a && b) { for (;;) {} } }\nstruct S { int g() const { return 1; } };");
+  CHECK(f.complexity == 4);   // 1 + if + && + for
+}
+TEST(exercise_findings_grader) {
+  auto* ex = exercise_by_id(1); TempDir d; start_exercise(*ex, d.p);
+  bool refused = false; try { start_exercise(*ex, d.p); } catch (const std::exception&) { refused = true; } CHECK(refused);   // never overwrites learner work
+  auto none = grade_exercise(*ex, d.p); CHECK(none.s.correctness == 1);
+  std::string t = get(d.p / "review/target.cpp"); auto ln = [&](const char* a) { int n = 0, r = 0; std::istringstream in(t); for (std::string l; std::getline(in, l);) { ++n; if (!r && l.find(a) != std::string::npos) r = n; } return r; };
+  std::ostringstream f;
+  f << ln("std::strcpy") << ": strcpy into 16 byte buffer overflows; a test with a 40 char user name under ASan proves it\n"
+    << ln("g_sessions[token]") << ": shared map written without a mutex: data race; a test with two threads and TSan shows it\n"
+    << ln("std::strcmp(presented") << ": strcmp is not constant-time so token compare leaks timing; test the helper uses a constant-time compare\n"
+    << ln("g_sessions.erase(it)") << ": erase invalidates the iterator, undefined behavior; test expiring two sessions in a row\n"
+    << ln("total / g_sessions") << ": division by zero when empty; test average_ttl with no sessions\n"
+    << "999: this line does not exist and the claim is nonsense about buffers\n";
+  put(d.p / "findings.md", f.str());
+  auto g = grade_exercise(*ex, d.p); CHECK(g.s.correctness == 5 && g.s.security == 5 && g.s.testing == 5 && g.s.clarity >= 4);
+  CHECK(g.report.find("false positives: 1") != std::string::npos);
+  put(d.p / "findings.md", std::to_string(ln("std::strcpy")) + ": bad\n");
+  auto w = grade_exercise(*ex, d.p); CHECK(w.s.correctness < 3 && w.s.clarity <= 2);
+}
+TEST(exercise_hint_ladder_locks_solution) {
+  auto* ex = exercise_by_id(2); TempDir d; start_exercise(*ex, d.p);
+  auto h1 = next_hint(*ex, d.p); CHECK(h1.rfind("Hint 1", 0) == 0 && !fs::exists(d.p / "SOLUTION"));
+  auto h2 = next_hint(*ex, d.p); CHECK(h2.rfind("Hint 2", 0) == 0 && !fs::exists(d.p / "SOLUTION"));
+  auto h3 = next_hint(*ex, d.p); CHECK(fs::exists(d.p / "SOLUTION/ring.hpp") && h3.find("RingBuffer") != std::string::npos);
+  CHECK(exercise_in(d.p) == ex);
+}
+TEST(exercise_full_grade_build_with_mutation_testing) {
+  auto* ex = exercise_by_id(2); TempDir d; start_exercise(*ex, d.p);
+  // untouched stub + empty tests: scores low on everything that matters
+  auto bad = grade_exercise(*ex, d.p); CHECK(bad.s.correctness == 1 && bad.s.testing == 1);
+  put_all(d.p, ex->reference);   // learner "solves" it
+  auto nt = grade_exercise(*ex, d.p); CHECK(nt.s.correctness == 5 && nt.s.testing == 1);   // correct code but no tests => testing 1
+  put(d.p / "tests/learner_tests.cpp", R"CMA(#include "mini.hpp"
+#include "ring.hpp"
+#include <stdexcept>
+int main() {
+  { bool t = false; try { RingBuffer<int> r(0); } catch (const std::invalid_argument&) { t = true; } CHECK(t); }
+  { RingBuffer<int> r(3); CHECK(r.push(1)); CHECK(r.push(2)); CHECK(r.push(3)); CHECK(r.full()); CHECK(!r.push(4));
+    CHECK(*r.pop() == 1); CHECK(*r.pop() == 2); CHECK(*r.pop() == 3); CHECK(!r.pop().has_value()); CHECK(r.empty()); }
+  { RingBuffer<int> r(3); r.push(1); r.push(2); r.push(3); r.pop(); r.pop(); CHECK(r.push(4)); CHECK(r.push(5));
+    CHECK(*r.pop() == 3); CHECK(*r.pop() == 4); CHECK(*r.pop() == 5); CHECK(r.empty()); }
+  { RingBuffer<int> r(2); r.push(1); r.push(2); r.pop(); CHECK(r.push(3)); CHECK(*r.pop() == 2); CHECK(*r.pop() == 3); }
+  return TESTS_DONE();
+}
+)CMA");
+  auto good = grade_exercise(*ex, d.p);
+  CHECK(good.s.correctness == 5 && good.s.security == 5 && good.s.testing == 5 && good.s.clarity == 5);
+  if (good.s.testing != 5) std::cerr << good.report;
+  // weak tests that only exercise the happy path leave mutants alive
+  put(d.p / "tests/learner_tests.cpp", "#include \"mini.hpp\"\n#include \"ring.hpp\"\nint main() { RingBuffer<int> r(2); CHECK(r.push(1)); CHECK(r.size() == 1); CHECK(!r.empty()); return TESTS_DONE(); }\n");
+  auto weak = grade_exercise(*ex, d.p); CHECK(weak.s.testing <= 3);
 }
 
 int main() {
